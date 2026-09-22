@@ -170,8 +170,3 @@ def apply_effect(
         key: metrics[key] - before[key] for key in effect if metrics[key] != before[key]
     }
     return metrics, effective
-
-
-def is_favourable(key: str, delta: int) -> bool:
-    """Whether a movement is an improvement, by the metric's own direction."""
-    return (delta > 0) == (METRICS_BY_KEY[key].good > 0) if delta else False

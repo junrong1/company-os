@@ -225,7 +225,7 @@ function AlternativeRow({
         // answers would switch the player into whichever landed second.
         disabled={!canFork || forking !== null}
         onClick={() => onFork(decision, alternative.index)}
-        title="Branch a timeline that takes this option instead"
+        title="Fork a timeline that takes this option instead"
       >
         {forking === mine ? 'Forking…' : 'Take this instead'}
       </button>

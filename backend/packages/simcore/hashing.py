@@ -108,10 +108,6 @@ def digest(value: Any) -> str:
     return hashlib.blake2b(canonical.encode(value), digest_size=_DIGEST_BYTES).hexdigest()
 
 
-def subsystem_hash(value: Any) -> str:
-    return digest(value)
-
-
 def state_hash(state: Mapping[str, Any]) -> StateHash:
     """Hash kernel state, subsystem by subsystem.
 
@@ -148,8 +144,3 @@ def state_hash(state: Mapping[str, Any]) -> StateHash:
     overall = digest({"shape_version": STATE_SHAPE_VERSION, "subsystems": subsystems})
 
     return StateHash(overall=overall, subsystems=subsystems, shape_version=STATE_SHAPE_VERSION)
-
-
-def empty_state() -> dict[str, Any]:
-    """A state dict with every declared subsystem present and empty."""
-    return {name: {} for name in SUBSYSTEMS}

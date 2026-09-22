@@ -92,10 +92,6 @@ def tick_of_day_start(day: int) -> int:
     return (day - 1) * TICKS_PER_SIM_DAY
 
 
-def ticks_from_sim_hours(hours: int) -> int:
-    return hours * TICKS_PER_SIM_HOUR
-
-
 def walk_duration_ticks(distance_tiles: int) -> int:
     """How many ticks it takes to walk `distance_tiles`.
 
