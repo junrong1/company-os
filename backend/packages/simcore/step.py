@@ -3065,9 +3065,21 @@ def checkpoint_not_reached(
 
 
 def resolve_checkpoint(
-    state: State, item_id: str, cp_index: int, option_index: int, in_person: bool
+    state: State,
+    item_id: str,
+    cp_index: int,
+    option_index: int,
+    in_person: bool,
+    supersedes: tuple[str, ...] = (),
 ) -> list[Emitted]:
-    """Settle a decision. Done in person, the tacit knowledge comes out too."""
+    """Settle a decision. Done in person, the tacit knowledge comes out too.
+
+    `supersedes` names requests about this item that the decision makes moot, and is used by a
+    fork alone. A fork settles the checkpoint at its first tick, so a question its copied prefix
+    was still waiting on could only ever be answered against a decision already taken — and since
+    the prefix never changes, refusing the fork over it refused that decision forever. The ids are
+    recorded on the event rather than re-derived, so a replay drops exactly the same requests.
+    """
     item = state.item(item_id)
     spec = state.spec_of(item_id)
 
@@ -3145,27 +3157,30 @@ def resolve_checkpoint(
     person.cp_index = -1
     item.status = STATUS_ACTIVE
 
-    return [
-        Emitted(
-            kind=EventKind.DECISION_RESOLVED,
-            payload={
-                "tick": state.tick,
-                "item": item_id,
-                "cp_index": cp_index,
-                "option_index": option_index,
-                "choice": option.label,
-                "note": option.note,
-                "in_person": in_person,
-                "tacit_recorded": bool(in_person and checkpoint.tacit),
-                "uninformed": list(uninformed),
-                "deltas": effective,
-                "draw_delta": draw_effective,
-                "draw_department": work.director_for(state.scenario, spec) if draw_delta else "",
-                "metrics": dict(state.metrics),
-                "item_status": item.status,
-            },
-        )
-    ]
+    payload: dict[str, Any] = {
+        "tick": state.tick,
+        "item": item_id,
+        "cp_index": cp_index,
+        "option_index": option_index,
+        "choice": option.label,
+        "note": option.note,
+        "in_person": in_person,
+        "tacit_recorded": bool(in_person and checkpoint.tacit),
+        "uninformed": list(uninformed),
+        "deltas": effective,
+        "draw_delta": draw_effective,
+        "draw_department": work.director_for(state.scenario, spec) if draw_delta else "",
+        "metrics": dict(state.metrics),
+        "item_status": item.status,
+    }
+    if supersedes:
+        # Only when there are some, so every decision that is not a fork's keeps the payload it
+        # always had — byte for byte, which the golden vectors hold it to.
+        for request_id in supersedes:
+            state.pending.pop(request_id, None)
+        payload["superseded_requests"] = list(supersedes)
+
+    return [Emitted(kind=EventKind.DECISION_RESOLVED, payload=payload)]
 
 
 def compare_options(

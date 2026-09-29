@@ -610,6 +610,13 @@ export interface RunStore {
   genesis: Genesis | null
   tick: bigint
   rate: number
+  /**
+   * The sequence the rate above is known as of. A logged `RATE_CHANGED` moves the rate only when
+   * it is newer than this, because the log is not the whole story about rate: a forked child's
+   * copied prefix carries its *parent's* rate changes and none of its own, so replaying it after
+   * the gateway has said "paused as of seq N" would put a stopped timeline back to ×3.
+   */
+  rateAsOf: bigint
   metrics: Record<string, number>
   /** The last movement per metric, as the kernel reported it after clamping. */
   deltas: Record<string, number>
@@ -696,12 +703,14 @@ export interface RunStore {
   applyAll(frames: Frame[]): void
   setConnection(status: ConnectionStatus, error?: string | null): void
   markDiverged(diverged: boolean): void
+  /** The rate the gateway reported, as of the head sequence it reported alongside it. */
+  learnRate(rate: number, asOfSeq: bigint): void
   reset(rate?: number): void
 }
 
 function emptyRun(): Omit<
   RunStore,
-  'apply' | 'applyAll' | 'setConnection' | 'markDiverged' | 'reset'
+  'apply' | 'applyAll' | 'setConnection' | 'markDiverged' | 'learnRate' | 'reset'
 > {
   return {
     connection: 'idle',
@@ -712,6 +721,7 @@ function emptyRun(): Omit<
     genesis: null,
     tick: 0n,
     rate: 1,
+    rateAsOf: 0n,
     metrics: {},
     deltas: {},
     trajectories: {},
@@ -831,6 +841,12 @@ export const useRunStore = create<RunStore>()(
 
     markDiverged(diverged: boolean): void {
       set({ diverged })
+    },
+
+    learnRate(rate: number, asOfSeq: bigint): void {
+      // Older than a rate change already applied: that change is the newer truth.
+      if (asOfSeq < get().rateAsOf) return
+      set({ rate, rateAsOf: asOfSeq })
     },
 
     /**
@@ -1016,11 +1032,19 @@ function applyEvent(set: Setter, get: Getter, frame: EventFrame, seq: bigint): v
   const tick = toBig(payload.tick ?? frame.tick)
   const patch: Partial<RunStore> = { appliedSeq: seq }
 
+  // The clock follows the tick the event was *appended* at — the envelope's — never the
+  // payload's. The two differ exactly where the payload names a future: `CEO_INPUT` and
+  // `INPUT_RECEIVED` carry the tick they will apply at. Reading that as "the kernel is here"
+  // was a ratchet: the render clock chased it, the next keypress was tagged a lead ahead of
+  // *that*, and its echo moved the clock further still — measured at a 9.4s input lag after
+  // fifteen seconds of walking, and every input refused past MAX_INPUT_LEAD_TICKS after ~75.
+  //
   // Monotonic, for the same reason the echo branch is: the echo is published from inside the
   // kernel's batch while that batch's events are published after it, so an event can arrive
   // carrying a tick the echo has already passed. `appliedSeq` carries the ordering guarantee
   // for everything else; the clock must not go backwards under it.
-  if (tick > state.tick) patch.tick = tick
+  const appendedAt = toBig(frame.tick)
+  if (appendedAt > state.tick) patch.tick = appendedAt
 
   if (frame.kind === 'GENESIS') {
     Object.assign(patch, readGenesis(payload), { runId: frame.run_id, tick })
@@ -1053,8 +1077,9 @@ function applyEvent(set: Setter, get: Getter, frame: EventFrame, seq: bigint): v
     patch.dailyCost = toInt(payload.total_cost)
   }
 
-  if (frame.kind === 'RATE_CHANGED') {
+  if (frame.kind === 'RATE_CHANGED' && seq > state.rateAsOf) {
     patch.rate = toInt(payload.rate, state.rate)
+    patch.rateAsOf = seq
   }
 
   if (frame.kind === 'RUN_TERMINATED') {

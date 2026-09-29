@@ -2725,19 +2725,8 @@ async def test_every_fork_refusal_carries_a_reason_and_mutates_nothing(runtime) 
         )
     assert unchanged() == before
 
-    # 4. An unanswered request about the item being re-decided. Reachable: the resolver leg
-    #    raises one on a blocked item, and the CEO is free to decide before it answers.
-    outstanding = runtime.fork(RUN, at_seq=decision_seq, option_index=1, idempotency_key="d")
-    assert outstanding.forked, "the control: with nothing outstanding this fork is legal"
-
-    second_run = _a_run_with_an_unanswered_request_at_its_decision(runtime)
-    refused = runtime.fork(
-        second_run[0], at_seq=second_run[1], option_index=1, idempotency_key="e"
-    )
-    assert not refused.forked
-    assert "unanswered request(s)" in refused.refusal
-    assert "already been taken" in refused.refusal
-    assert runtime.store.run_row(child_run_id_for(second_run[0], "e")) is None
+    # (An unanswered request about the item being re-decided used to be a fifth refusal. It is
+    #  superseded instead; see `test_a_fork_supersedes_a_request_about_the_item_it_re_decides`.)
 
     # And an option that does not exist, which `resolve_checkpoint` refuses on the fold rather
     # than after the copy — the reason the alternative is applied before anything is written.
@@ -2777,6 +2766,54 @@ def _a_run_with_an_unanswered_request_at_its_decision(runtime) -> tuple[str, int
         ),
     )
     return other, envelopes[0].seq
+
+
+async def test_a_fork_supersedes_a_request_about_the_item_it_re_decides(runtime) -> None:
+    """A decision taken while its item had a request out used to be unforkable, forever.
+
+    The fork refused over the request, and told the player to wait for the answer — but it read
+    the request off the *prefix*, which is history and never changes, so waiting could not clear
+    it. With no provider configured nothing answers, and the shipped company raises one four
+    seconds into a run: the walk-decide-fork loop the product is built around was refused on most
+    plays. The child now retires the request with its decision, and says so on the event.
+    """
+    parent, decision_seq = _a_run_with_an_unanswered_request_at_its_decision(runtime)
+    assert "req-still-waiting" in runtime.runs[parent].state.pending, "the fixture's premise"
+
+    outcome = runtime.fork(parent, at_seq=decision_seq, option_index=1, idempotency_key="moot")
+
+    assert outcome.forked, outcome.refusal
+    child = runtime.runs[outcome.child_run_id]
+    assert "req-still-waiting" not in child.state.pending
+    decided = [
+        envelope.decoded_payload()
+        for envelope in runtime.store.read_events(outcome.child_run_id)
+        if envelope.kind is EventKind.DECISION_RESOLVED
+    ][-1]
+    assert decided["superseded_requests"] == ["req-still-waiting"]
+
+    # The parent is untouched: its request is still waiting, where it was.
+    assert "req-still-waiting" in runtime.runs[parent].state.pending
+
+    # And the child's log is the whole story. A restart rebuilds the same state, and neither the
+    # fold's projection nor a grandchild's fork sees the superseded request as outstanding.
+    before = hashing.state_hash(sim.snapshot(child.state)).overall
+    del runtime.runs[outcome.child_run_id]
+    rebuilt = runtime.resume_run(outcome.child_run_id)
+    assert hashing.state_hash(sim.snapshot(rebuilt.state)).overall == before
+    refolded = folder.fold(runtime.store.read_events(outcome.child_run_id), at_live_head=True)
+    assert "req-still-waiting" not in refolded.outstanding_requests
+
+
+async def test_an_ordinary_decision_keeps_the_payload_it_always_had(runtime) -> None:
+    """Only a fork's decision names superseded requests; every other one is byte-for-byte as it was."""
+    _run, decision_seq = _a_decision_to_reconsider(runtime)
+    decided = next(
+        envelope.decoded_payload()
+        for envelope in runtime.store.read_events(RUN)
+        if envelope.seq == decision_seq
+    )
+    assert "superseded_requests" not in decided
 
 
 async def test_a_fork_without_an_idempotency_key_is_refused(runtime) -> None:
@@ -3226,6 +3263,59 @@ async def test_switching_into_a_paused_fork_leaves_it_paused(runtime) -> None:
     ], "a rate change from zero to zero was appended, describing no event"
 
 
+def _running(runtime, *run_ids: str) -> dict[str, int]:
+    return {run_id: runtime.runs[run_id].rate for run_id in run_ids}
+
+
+async def test_a_stale_switch_still_leaves_one_clock_in_the_lineage(runtime) -> None:
+    """A tab that missed a switch sends one from a timeline that is no longer running.
+
+    `from` is what the caller believes is running. Before, a switch from an already-paused
+    timeline paused nothing and resumed the target, so two switches from one stale tab left both
+    children ticking in one lineage.
+    """
+    parent, first, second = _a_lineage_of(runtime, timelines=3)
+    runtime.set_rate(parent, 1)
+
+    assert runtime.switch_to(parent, first, rate=1).switched
+    stale = runtime.switch_to(parent, second, rate=1)
+
+    assert stale.switched, stale.refusal
+    assert _running(runtime, parent, first, second) == {parent: 0, first: 0, second: 1}
+
+
+async def test_starting_a_sibling_clock_by_command_pauses_the_one_that_was_running(runtime) -> None:
+    """`set_rate` on a sibling was a second way into a lineage with two clocks."""
+    parent, child = _a_lineage_of(runtime, timelines=2)
+    runtime.set_rate(parent, 1)
+
+    runtime.set_rate_in_lineage(child, 2)
+
+    assert _running(runtime, parent, child) == {parent: 0, child: 2}
+    assert int(runtime.store.run_row(parent)["rate"]) == 0
+
+
+async def test_pausing_by_command_touches_nothing_else_in_the_lineage(runtime) -> None:
+    parent, child = _a_lineage_of(runtime, timelines=2)
+    runtime.set_rate(parent, 1)
+
+    runtime.set_rate_in_lineage(child, 0)
+
+    assert _running(runtime, parent, child) == {parent: 1, child: 0}
+
+
+async def test_a_rate_that_is_not_a_speed_is_refused(runtime) -> None:
+    from kernel.loop import MAX_RATE
+
+    parent, child = _a_lineage_of(runtime, timelines=2)
+    with pytest.raises(ValueError, match="fastest"):
+        runtime.set_rate(parent, MAX_RATE + 1)
+
+    refused = runtime.switch_to(parent, child, rate=100_000)
+    assert not refused.switched
+    assert "speed" in refused.refusal
+
+
 async def test_a_switch_into_another_lineage_or_into_yourself_is_refused(runtime) -> None:
     """Two refusals, each mutating nothing. A Universe is one genesis's tree."""
     parent, child = _a_lineage_of(runtime, timelines=2)
@@ -3420,3 +3510,22 @@ async def test_the_tree_keeps_the_row_for_a_timeline_this_process_has_not_folded
 
     assert node["tick"] == int(row["current_tick"])
     assert node["rate"] == int(row["rate"])
+
+
+def test_the_clock_runs_at_its_rate_rather_than_losing_a_fraction_every_wake() -> None:
+    """A wake is 50 ms and change, which at ×1 owes about two ticks and is rarely a whole number.
+
+    Truncating it every wake ran the clock at two-thirds of its rate — 24.5 ticks a second
+    against 36, measured on the compose stack — and the client's inputs landed seconds late.
+    """
+    from kernel.loop import ticks_owed
+    from simcore import time as simtime
+
+    for wake in (0.05, 0.055, 0.061):
+        for rate in (1, 3):
+            carried, ran, wakes = 0.0, 0, 200
+            for _ in range(wakes):
+                whole, carried = ticks_owed(wake, rate, carried)
+                ran += whole
+            expected = wakes * wake * simtime.TICKS_PER_WALL_SECOND_AT_BASE_RATE * rate
+            assert abs(ran - expected) <= 1, (wake, rate, ran, expected)

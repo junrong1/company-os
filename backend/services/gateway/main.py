@@ -496,10 +496,10 @@ def post_switch(run_id: str, body: dict[str, Any] | None = None) -> dict[str, An
     addressed to one run and dispatched against its state, and a switch belongs to neither of the
     two runs it touches — it belongs to the lineage.
 
-    `run_id` is the timeline being left, and `to` is the one being entered. That direction is
-    deliberate: the client knows which run it is attached to and is asking to leave it, so a
-    request that arrives with a stale `run_id` — the player switched in another tab — is refused
-    rather than quietly pausing whatever the server thought was current.
+    `run_id` is the timeline being left, and `to` is the one being entered. A request that arrives
+    with a stale `run_id` — the player switched in another tab — is not refused: whatever is running
+    in the lineage is paused before `to` resumes, so the lineage ends with one clock whichever
+    timeline the caller believed it was standing in.
 
     `rate` is optional. Omitted, the incoming timeline resumes at the rate it was left at, which is
     zero for a fork nobody has started: switching into a paused timeline leaves it paused, and the

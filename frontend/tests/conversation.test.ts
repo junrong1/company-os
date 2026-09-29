@@ -1644,6 +1644,27 @@ describe('typing into the ask box', () => {
     expect(typingTarget(document.createElement('select'))).toBe(true)
     expect(typingTarget(document.createElement('summary'))).toBe(true)
   })
+
+  it('does not let a clicked button swallow the walk keys', () => {
+    // Focus stays on Pause, ×3 or a stage tab after a click; the CEO must still walk.
+    const button = document.createElement('button')
+    for (const key of ['ArrowUp', 'ArrowLeft', 'w', 'a', 's', 'd']) {
+      expect(typingTarget(button, key)).toBe(false)
+    }
+    expect(typingTarget(document.createElement('summary'), 'ArrowDown')).toBe(false)
+  })
+
+  it('still leaves a button its own keys, so Tab moves focus and Enter presses it', () => {
+    const button = document.createElement('button')
+    expect(typingTarget(button, 'Tab')).toBe(true)
+    expect(typingTarget(button, 'Enter')).toBe(true)
+    expect(typingTarget(button, ' ')).toBe(true)
+  })
+
+  it('keeps walk keys out of a text box and a radio group, whatever the key', () => {
+    expect(typingTarget(document.createElement('input'), 'w')).toBe(true)
+    expect(typingTarget(document.createElement('input'), 'ArrowDown')).toBe(true)
+  })
 })
 
 // =========================================================================

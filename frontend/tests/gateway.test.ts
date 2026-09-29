@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createRun,
   fetchGatewayStatus,
+  fetchRunState,
   fetchScenarios,
   GatewayUnreachable,
+  RunNotFound,
 } from '../src/net/gateway'
 import { rememberRunInLocation, runIdFromLocation } from '../src/net/runid'
 
@@ -324,5 +326,22 @@ describe('remembering the run in the URL', () => {
     rememberRunInLocation('run-second')
 
     expect(runIdFromLocation(window.location.search)).toBe('run-second')
+  })
+})
+
+describe('fetchRunState', () => {
+  it('reads the rate and the head sequence it is true as of', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ run_id: 'r', tick: 87, rate: 0, head_seq: 13 }), { status: 200 })),
+    )
+    const state = await fetchRunState('r')
+    expect(state.rate).toBe(0)
+    expect(state.head_seq).toBe(13)
+  })
+
+  it('names a run the gateway has never heard of, rather than a dropped stream', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"detail":"no such run"}', { status: 404 })))
+    await expect(fetchRunState('typo')).rejects.toBeInstanceOf(RunNotFound)
   })
 })

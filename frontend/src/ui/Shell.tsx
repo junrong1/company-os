@@ -25,7 +25,7 @@ import { PAL } from '../design/tokens'
 import { ChainStrip } from '../dag/ChainStrip'
 import { Dag } from '../dag/Dag'
 import { Renderer } from '../render/index'
-import { universeReportUrl } from '../net/gateway'
+import { fetchRunState, RunNotFound, universeReportUrl } from '../net/gateway'
 import { EventStream, newIdempotencyKey, submitCommand } from '../net/stream'
 import { runState, subscribeTo, useRunStore } from '../net/store'
 import { comparePayload } from './comparison-model'
@@ -104,6 +104,8 @@ export function Shell({
   const [stage, setStage] = useState<Stage>('office')
   const [rejection, setRejection] = useState<string | null>(null)
   const [startingRun, setStartingRun] = useState(false)
+  /** Set when the gateway says this run does not exist, which the stream alone cannot tell. */
+  const [missingRun, setMissingRun] = useState<string | null>(null)
   // Which node the Universe opens on. Set by a fork, which is the one way a player arrives at
   // that stage without having gone there — so it is the one time the tree has to say where they
   // have landed rather than waiting to be asked.
@@ -148,7 +150,25 @@ export function Shell({
     const stream =
       makeStream === undefined ? new EventStream({ runId }) : makeStream(runId)
     stream.start()
-    return () => stream.stop()
+
+    // The rate is the one thing the log cannot tell a client that has just attached; see
+    // `fetchRunState`. Quiet on failure: the stream still carries every rate change from here on.
+    // Skipped under an injected stream, which is a test with no gateway behind it.
+    const controller = new AbortController()
+    setMissingRun(null)
+    // A start that succeeded lands here with a new id; the button that asked for it is done.
+    setStartingRun(false)
+    if (makeStream === undefined) {
+      fetchRunState(runId, controller.signal)
+        .then((state) => runState().learnRate(state.rate, BigInt(state.head_seq)))
+        .catch((cause: unknown) => {
+          if (cause instanceof RunNotFound) setMissingRun(cause.message)
+        })
+    }
+    return () => {
+      controller.abort()
+      stream.stop()
+    }
   }, [runId, makeStream])
 
   // --- the renderer -----------------------------------------------------
@@ -367,7 +387,7 @@ export function Shell({
       // control, Tab is how you leave it and the arrows are how you pick a radio option — and the
       // decision tray is built out of radios. Swallowing them globally would make the tray
       // unusable without a mouse and would remove focus navigation from the whole app.
-      if (typingTarget(event.target)) return
+      if (typingTarget(event.target, event.key)) return
 
       if (event.key === 'Tab') {
         event.preventDefault()
@@ -500,6 +520,7 @@ export function Shell({
   const hints = useMemo(() => pendingHints(dismissed), [dismissed])
 
   const banner = useMemo(() => {
+    if (missingRun !== null) return missingRun
     if (terminal !== null) return `The run ended: ${terminal.reason}`
     if (rejection !== null) return rejection
     if (sequenceGap) return 'The stream lost an event; reconnecting will resume from the gap.'
@@ -509,7 +530,7 @@ export function Shell({
     // hole in the sequence, and reporting it only when the socket drops would mean never.
     if (lastError !== null) return lastError
     return null
-  }, [terminal, rejection, sequenceGap, connection, lastError, diverged])
+  }, [missingRun, terminal, rejection, sequenceGap, connection, lastError, diverged])
 
   return (
     <main className="shell" data-stage={stage} data-connection={connection}>
@@ -575,7 +596,7 @@ export function Shell({
           {banner}
           {/* A finished run is a dead screen otherwise, and the whole point of a run this
               short is that two of them can be compared in one sitting (R26). */}
-          {terminal !== null && onStartRun !== undefined && (
+          {(terminal !== null || missingRun !== null) && onStartRun !== undefined && (
             <button
               type="button"
               className="banner__action"
@@ -587,7 +608,7 @@ export function Shell({
                 onStartRun()
               }}
             >
-              {startingRun ? 'Starting…' : 'Start another'}
+              {startingRun ? 'Starting…' : missingRun !== null ? 'Start a run' : 'Start another'}
             </button>
           )}
         </p>

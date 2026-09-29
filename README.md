@@ -168,8 +168,9 @@ curl -s -X POST http://127.0.0.1:8800/runs/<child>/commands \
 A fork of a terminated run works — going back from a timeline that ended is the
 point. A refusal is a `200` with a `refusal` sentence rather than an error status:
 pointing at a sequence that is not a decision, an option that does not exist, a
-prefix above the copy bound, a request still unanswered about the item being
-re-decided, or a decision at or past the horizon the lineage was created with.
+prefix above the copy bound, or a decision at or past the horizon the lineage was
+created with. A request still unanswered about the item being re-decided is not a
+refusal: the child's decision supersedes it, and names it on its `DECISION_RESOLVED`.
 
 Every timeline in a tree carries the same `lineage_root_id`, which is how the spend
 aggregate and the response cache span a lineage without walking a chain of parents.

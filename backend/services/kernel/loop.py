@@ -206,6 +206,12 @@ MAX_CATCHUP_TICKS = simtime.TICKS_PER_SIM_DAY
 #: excursion cannot hold the GIL past the point where stream jitter shows.
 MAX_BATCH_TICKS = 120
 
+# The fastest a clock may be set to run. The client offers pause, ×1 and ×3; this leaves room above
+# that while refusing the values that are not a speed at all — ×100000 played a thirty-day run to
+# its horizon in under a second from one unauthenticated command, which is a way to end somebody
+# else's run rather than to watch it.
+MAX_RATE = 10
+
 #: After this long with no subscribers, an active run has its rate set to zero — and the change
 #: is logged, so nothing happens silently.
 #:
@@ -552,6 +558,13 @@ class SwitchOutcome:
         }
 
 
+def ticks_owed(elapsed_seconds: float, rate: int, carried: float) -> tuple[int, float]:
+    """Whole ticks one wake should run, and the fraction it leaves for the next."""
+    owed = elapsed_seconds * simtime.TICKS_PER_WALL_SECOND_AT_BASE_RATE * rate + carried
+    whole = int(owed)
+    return whole, owed - whole
+
+
 @dataclass(slots=True)
 class RunLoop:
     """One run's clock. Exactly one of these exists per active run."""
@@ -567,6 +580,8 @@ class RunLoop:
     rate_effective_tick: int = 0
     #: Wall-clock instant of the last wake, from a monotonic clock.
     last_wake: float = field(default_factory=time.monotonic)
+    #: The fraction of a tick a wake owed and did not run, carried to the next wake. See `_run_loop`.
+    owed_fraction: float = 0.0
     last_wake_wall: str = ""
     #: The last tick the clock actually reached, and when it reached it, from a monotonic clock.
     #:
@@ -1083,6 +1098,8 @@ class KernelRuntime:
         """
         if rate < 0:
             raise ValueError("rate cannot be negative")
+        if rate > MAX_RATE:
+            raise ValueError(f"rate {rate} is above the fastest this clock runs, x{MAX_RATE}")
 
         run = self.runs[run_id]
         with run.lock:
@@ -1354,14 +1371,21 @@ class KernelRuntime:
                 return
 
             if run.rate == 0:
+                run.owed_fraction = 0.0
                 await self._maybe_zero_idle_rate(run)
                 continue
 
             await self._maybe_zero_idle_rate(run)
             if run.rate == 0:
+                run.owed_fraction = 0.0
                 continue
 
-            wanted = int(elapsed * simtime.TICKS_PER_WALL_SECOND_AT_BASE_RATE * run.rate)
+            # The fraction is carried, not truncated. A wake is 50 ms plus scheduling and the
+            # batch it ran, so at ×1 it owes about 1.9 ticks — and `int()` of that every wake ran
+            # the clock at two-thirds of its rate (measured: 24.5 ticks a second against 36). The
+            # client's render clock then led the kernel by its whole extrapolation budget, and every
+            # input landed that far late. The render clock keeps its remainder for the same reason.
+            wanted, run.owed_fraction = ticks_owed(elapsed, run.rate, run.owed_fraction)
             if wanted <= 0:
                 continue
 
@@ -2164,8 +2188,18 @@ class KernelRuntime:
                 )
             )
 
+        if rate is not None and not 0 <= int(rate) <= MAX_RATE:
+            return SwitchOutcome(
+                refusal=f"rate {rate} is not a speed this clock runs at (0 to {MAX_RATE})."
+            )
+
         with self._lineage_lock(root):
             paused_at = self._pause_for_switch(from_run_id, from_row)
+            # The run named as `from` is the one the caller *believes* is running, and a stale tab
+            # can be wrong about that: switching from a timeline that was already paused used to
+            # pause nothing and resume the target, leaving two clocks in one lineage. Whatever else
+            # is running here stops too, so the invariant holds whatever the caller believed.
+            self._pause_the_rest_of_lineage(root, keep=to_run_id)
 
             # Registered before the rate is set, because `set_rate` reads `self.runs` and a
             # timeline nobody has looked at since a restart is a row without a `RunLoop`. Folding
@@ -2252,6 +2286,41 @@ class KernelRuntime:
         if run.rate != 0:
             self.set_rate(run_id, 0)
         return run.state.tick
+
+    def set_rate_in_lineage(self, run_id: str, rate: int) -> Envelope | None:
+        """`set_rate` for a command, holding the one-clock-per-lineage rule (M49).
+
+        Starting a clock pauses every other timeline in its lineage first, under the lineage's lock,
+        in the order a switch uses: stop the others, then start this one, so a crash between the two
+        leaves nothing ticking rather than two things. Without it, `set_rate` on a sibling was a
+        second way into a lineage with two clocks — one the switch's guarantees never covered, and
+        only a restart's `resume_all` would have noticed.
+        """
+        if rate <= 0:
+            return self.set_rate(run_id, rate)
+        row = self.store.run_row(run_id)
+        if row is None:
+            raise KeyError(f"no such run: {run_id}")
+        with self._lineage_lock(str(row["lineage_root_id"])):
+            self._pause_the_rest_of_lineage(str(row["lineage_root_id"]), keep=run_id)
+            return self.set_rate(run_id, rate)
+
+    def _pause_the_rest_of_lineage(self, lineage_root_id: str, keep: str) -> list[str]:
+        """Pause every running timeline in this lineage except `keep`. The caller holds its lock."""
+        paused = []
+        for other in lineage.running_in_lineage(self.store.engine, lineage_root_id):
+            if other == keep:
+                continue
+            run = self.runs.get(other)
+            if run is not None and run.rate != 0:
+                self.set_rate(other, 0)
+                paused.append(other)
+        if paused:
+            log.info(
+                "paused the other clocks in a lineage",
+                extra={"lineage": lineage_root_id, "kept": keep, "paused": paused},
+            )
+        return paused
 
     def _lineage_lock(self, lineage_root_id: str) -> threading.Lock:
         """The lock for one lineage, created on first use.
@@ -2417,21 +2486,30 @@ class KernelRuntime:
             # request raised from a command path is in the first and not the second, so the
             # projection is the conservative reading — and it is the one a restarted kernel
             # dispatches from, which is exactly the set the child would inherit.
-            blocking = sorted(
-                request_id
-                for request_id, subject in folded.outstanding_requests.items()
-                if subject.get("owning_item") == item_id
-            )
-            if blocking:
-                return ForkOutcome(
-                    refusal=(
-                        f"{item_id} still has {len(blocking)} unanswered request(s) at sequence "
-                        f"{through_seq} ({', '.join(blocking)}). This fork settles that "
-                        "checkpoint at its own first tick, so the copied question could only "
-                        "ever be answered against a decision that has already been taken. Wait "
-                        "for the answer or let the request reach its deadline, then fork."
-                    )
+            # Requests about the item being re-decided are superseded rather than refused over.
+            # This fork settles that checkpoint at its own first tick, so a copied question could
+            # only ever be answered against a decision already taken — and the prefix is history,
+            # so the refusal this used to be could never clear: waiting changed nothing, and a
+            # decision taken while its item had a request out could never be forked at all. With
+            # no provider configured nothing answers those requests, and in the shipped company
+            # one is raised four seconds into a run, before most players reach the desk.
+            #
+            # Both readings, for the reason given above: the projection holds requests raised from
+            # a command path that `pending` never regenerated.
+            superseded = tuple(
+                sorted(
+                    {
+                        request_id
+                        for request_id, subject in folded.outstanding_requests.items()
+                        if subject.get("owning_item") == item_id
+                    }
+                    | {
+                        request_id
+                        for request_id, request in child_state.pending.items()
+                        if request.owning_item == item_id
+                    }
                 )
+            )
 
             try:
                 emitted = sim.resolve_checkpoint(
@@ -2440,6 +2518,7 @@ class KernelRuntime:
                     cp_index,
                     option_index,
                     in_person=bool(payload["in_person"]),
+                    supersedes=superseded,
                 )
             except sim.CommandRejected as rejected:
                 return ForkOutcome(refusal=str(rejected))
@@ -2531,7 +2610,7 @@ class KernelRuntime:
         child.statement_subjects = {
             request_id: dict(subject)
             for request_id, subject in folded.outstanding_requests.items()
-            if subject.get("service") == pend.BENCH
+            if subject.get("service") == pend.BENCH and request_id not in superseded
         }
         self.runs[child_run_id] = child
         self._publish(child, result.envelopes)

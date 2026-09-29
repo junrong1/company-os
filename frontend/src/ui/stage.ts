@@ -60,8 +60,15 @@ export function nextStage(current: Stage): Stage {
  * shrinks in real terms exactly as the clock speeds up — six ticks is 167 ms at ×1 and 56 ms at
  * ×3, which no longer covers the batch. Holding the wall budget fixed instead keeps the margin
  * and keeps the felt latency the same at every rate.
+ *
+ * It also has to cover how far the render clock trails the kernel, which a round trip does not
+ * show. Echoes land after the batch that produced them commits, so the render clock sits about
+ * three ticks (~85 ms) behind. At 150 ms that left a median of two ticks of margin and refused
+ * 6 of 80 inputs on the compose stack — hidden until the kernel ran at its real rate, because a
+ * kernel losing a third of every second let the client drift ahead and pad the budget for free.
+ * 250 ms is that lag, a round trip and a wake, with room to spare.
  */
-export const INPUT_LEAD_MS = 150n
+export const INPUT_LEAD_MS = 250n
 
 /** Never tag an input for the very next tick, however slowly the clock is running. */
 export const MIN_INPUT_LEAD_TICKS = 4n
@@ -117,16 +124,21 @@ export const KEY_BITS: Record<string, number> = {
  * load-bearing rather than merely polite: "why" and "who decides" are typed with W, A, S and D
  * in them, so a stage that took its keys unconditionally would walk the CEO out of the
  * conversation while the CEO was typing into it.
+ *
+ * A button and a `<summary>` are different: their native keys are Tab, Enter and Space, and
+ * none of those walks. Claiming every key for them meant that clicking Pause, ×3, a stage tab
+ * or "Got it" left focus on it and the CEO would not move again until the player clicked the
+ * floor — which reads as the controls having broken. So for those two, only a key that is not
+ * a walk key belongs to the control. Omitting `key` keeps the conservative answer.
  */
-export function typingTarget(target: EventTarget | null): boolean {
+export function typingTarget(target: EventTarget | null, key?: string): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
+  if (tag === 'BUTTON' || tag === 'SUMMARY') return key === undefined || !(key in KEY_BITS)
   return (
     tag === 'INPUT' ||
     tag === 'TEXTAREA' ||
     tag === 'SELECT' ||
-    tag === 'BUTTON' ||
-    tag === 'SUMMARY' ||
     // Coerced rather than returned directly: `||` yields its last operand, and
     // `isContentEditable` is absent on some elements and in jsdom, so the declared `boolean`
     // return could hand back `undefined`. Harmless where the result is only ever tested for

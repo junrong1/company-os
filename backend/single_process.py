@@ -135,7 +135,17 @@ class InProcessKernel:
             return CommandResult(status=Outcome.RUN_NOT_FOUND, reason=f"no run {run_id}")
 
         if kind == "set_rate":
-            envelope = self.runtime.set_rate(run_id, int(payload["rate"]))
+            # Checked here rather than left to `int()`: a missing, fractional, boolean or negative
+            # rate is the client's mistake and gets a sentence, where it used to be a 500.
+            rate = payload.get("rate")
+            if isinstance(rate, bool) or not isinstance(rate, int):
+                return CommandResult(
+                    status=Outcome.REJECTED, reason=f"rate {rate!r} is not a whole number"
+                )
+            try:
+                envelope = self.runtime.set_rate_in_lineage(run_id, rate)
+            except ValueError as refused:
+                return CommandResult(status=Outcome.REJECTED, reason=str(refused))
             return CommandResult(
                 status=Outcome.APPLIED,
                 applied_tick=run.state.tick,

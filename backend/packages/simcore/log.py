@@ -357,6 +357,12 @@ def fold(
             logged_outputs.setdefault(tick, []).append(envelope)
             continue
 
+        if kind is EventKind.DECISION_RESOLVED:
+            # A fork's decision can retire requests it made moot; see `resolve_checkpoint`.
+            # Falls through: the decision is still an input to re-issue below.
+            for request_id in payload.get("superseded_requests", ()):
+                outstanding.pop(request_id, None)
+
         if kind is EventKind.INPUT_RECEIVED:
             outstanding.pop(envelope.request_id or payload.get("request_id", ""), None)
             inputs.setdefault(issued_at_tick(payload, envelope.tick), []).append(envelope)
@@ -492,6 +498,7 @@ def _apply_input(state: sim.State, envelope: Envelope) -> list[sim.Emitted]:
             int(payload["cp_index"]),
             int(payload["option_index"]),
             in_person=bool(payload["in_person"]),
+            supersedes=tuple(payload.get("superseded_requests", ())),
         )
 
     if kind is EventKind.QUESTION_ANSWERED:

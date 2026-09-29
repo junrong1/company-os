@@ -402,3 +402,82 @@ describe('the clock only moves forward', () => {
     expect(useRunStore.getState().appliedSeq).toBe(2n)
   })
 })
+
+describe('the clock an event moves', () => {
+  /** A `CEO_INPUT` as the kernel appends it: at tick 86, scheduling the input for tick 148. */
+  function inputFrame(seq: number, appendedAt: number, appliesAt: number) {
+    return {
+      kind: 'CEO_INPUT',
+      seq: String(seq),
+      tick: String(appendedAt),
+      schema_ver: 1,
+      rules_ver: 'test',
+      run_id: 'run-1',
+      command_id: `cmd-${seq}`,
+      request_id: '',
+      payload: { tick: appliesAt, bitmask: 2, submitted_at_tick: appendedAt },
+    }
+  }
+
+  it('follows the tick an event was appended at, not the future tick an input applies at', () => {
+    useRunStore.getState().apply(genesisFrame())
+    useRunStore.getState().apply(inputFrame(2, 86, 148))
+
+    // Reading the payload's tick put the client 62 ticks ahead of a kernel that had not got
+    // there, and the render clock chased it — so every later keypress was tagged further ahead.
+    expect(useRunStore.getState().tick).toBe(86n)
+  })
+
+  it('does not ratchet forward across a run of inputs', () => {
+    useRunStore.getState().apply(genesisFrame())
+    for (let seq = 2; seq < 12; seq += 1) {
+      const appendedAt = seq * 10
+      useRunStore.getState().apply(inputFrame(seq, appendedAt, appendedAt + 60))
+    }
+
+    expect(useRunStore.getState().tick).toBe(110n)
+  })
+})
+
+describe('the rate a client attaches to', () => {
+  function rateFrame(seq: number, rate: number) {
+    return {
+      kind: 'RATE_CHANGED',
+      seq: String(seq),
+      tick: String(seq * 10),
+      schema_ver: 1,
+      rules_ver: 'test',
+      run_id: 'run-1',
+      command_id: '',
+      request_id: '',
+      payload: { tick: seq * 10, rate },
+    }
+  }
+
+  it('takes the gateway rate for a run whose log never changed it, like a paused fork', () => {
+    useRunStore.getState().apply(genesisFrame())
+    useRunStore.getState().learnRate(0, 13n)
+
+    expect(useRunStore.getState().rate).toBe(0)
+  })
+
+  it("ignores a copied prefix's rate change once the gateway has spoken for a later sequence", () => {
+    // The parent ran at ×3 before the decision; the child forked from it is paused.
+    useRunStore.getState().apply(genesisFrame())
+    useRunStore.getState().learnRate(0, 13n)
+    useRunStore.getState().apply(rateFrame(5, 3))
+
+    expect(useRunStore.getState().rate).toBe(0)
+  })
+
+  it('lets a rate change newer than the read win, whichever arrives first', () => {
+    useRunStore.getState().apply(genesisFrame())
+    useRunStore.getState().learnRate(0, 13n)
+    useRunStore.getState().apply(rateFrame(14, 1))
+    expect(useRunStore.getState().rate).toBe(1)
+
+    // And a read that answered before that change landed does not undo it.
+    useRunStore.getState().learnRate(0, 13n)
+    expect(useRunStore.getState().rate).toBe(1)
+  })
+})

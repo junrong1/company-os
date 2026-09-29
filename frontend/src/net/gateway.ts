@@ -360,6 +360,48 @@ export async function fetchLineage(
   return (await response.json()) as LineageWire
 }
 
+/**
+ * The gateway has never heard of this run — a mistyped `?run=`, or a store wiped since.
+ *
+ * Its own class because the stream cannot say it: a WebSocket to an unknown run just closes, which
+ * the client would otherwise report as a dropped stream and retry forever.
+ */
+export class RunNotFound extends Error {
+  readonly runId: string
+
+  constructor(runId: string) {
+    super(`There is no run called "${runId}" on this backend.`)
+    this.name = 'RunNotFound'
+    this.runId = runId
+  }
+}
+
+/** The slice of `GET /runs/{id}/state` the client reads. */
+export interface RunStateWire {
+  tick: number
+  rate: number
+  head_seq: number
+}
+
+/**
+ * Where a run's clock stands, as the gateway says it now.
+ *
+ * Read once on attach because the log cannot answer it: a run created at ×1 or forked at 0 has
+ * never *changed* rate, so a reload has no `RATE_CHANGED` to replay and would show a paused
+ * timeline as running.
+ */
+export async function fetchRunState(runId: string, signal?: AbortSignal): Promise<RunStateWire> {
+  let response: Response
+  try {
+    response = await fetch(`${GATEWAY_BASE}/runs/${encodeURIComponent(runId)}/state`, { signal })
+  } catch (cause) {
+    throw new GatewayUnreachable(cause)
+  }
+  if (response.status === 404) throw new RunNotFound(runId)
+  if (!response.ok) throw new Error(`the gateway answered ${response.status} to a state read`)
+  return (await response.json()) as RunStateWire
+}
+
 // =========================================================================
 // Forking: taking a past decision differently (U25)
 // =========================================================================

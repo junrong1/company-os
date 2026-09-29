@@ -230,6 +230,23 @@ def test_a_command_submitted_while_paused_resolves_rather_than_hanging(api) -> N
     assert body["produced_seq"] == []
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"rate": -1}, {"rate": "x"}, {"rate": 1.5}, {"rate": True}, {"rate": 100_000}],
+    ids=["missing", "negative", "text", "fractional", "bool", "not-a-speed"],
+)
+def test_a_bad_rate_is_refused_with_a_reason_rather_than_a_500(api, payload) -> None:
+    """Each of these used to reach `int(payload["rate"])` and come back a 500 — or, for the last,
+    be accepted and play a thirty-day run to its horizon in under a second."""
+    response = command(api, "set_rate", payload, f"bad-{sorted(payload.items())}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == Outcome.REJECTED
+    assert body["reason"]
+    assert body["produced_seq"] == []
+
+
 def test_set_rate_is_accepted_while_paused_so_a_pause_is_not_a_one_way_door(api) -> None:
     """The guard must not reject the one command that can lift the pause.
 
